@@ -102,20 +102,14 @@ let unquote_constraint_type trm (* of type constraint_type *) : UnivConstraint.k
     else not_supported_verb trm "unquote_constraint_type"
   | _ -> bad_term_verb trm "unquote_constraint_type"
 
-(* MetaRocq constraints relate universes, Rocq ones relate levels: [l1 < l2]
-   is quoted as [l1 + 1 <= l2] (see [Constr_quoter.quote_univ_constraint]). *)
+(* MetaRocq constraints relate universes, as Rocq ones do *)
 let unquote_univ_constraint evm c (* of type univ_constraint *) : _ * UnivConstraint.t =
   let c, u2 = unquote_pair c in
   let u1, c = unquote_pair c in
-  let evm, v1 = unquote_universe evm u1 in
-  let evm, v2 = unquote_universe evm u2 in
+  let evm, u1 = unquote_universe evm u1 in
+  let evm, u2 = unquote_universe evm u2 in
   let c = unquote_constraint_type c in
-  let level u v = match Universe.level v with
-    | Some l -> l
-    | None -> not_supported_verb u "unquote_univ_constraint" in
-  match c, Universe.repr v1 with
-  | UnivConstraint.Le, [(l1, 1)] -> evm, (l1, UnivConstraint.Lt, level u2 v2)
-  | _ -> evm, (level u1 v1, c, level u2 v2)
+  evm, (u1, c, u2)
 
 
 (* set given by MSets.MSetWeakList.Make *)
@@ -161,14 +155,14 @@ let denote_ucontext env evm trm (* of type UContext.t *) : _ * UVars.UContext.t 
   let l = unquote_list l in
   let evm, vars = map_evm unquote_level evm l in
   let evm, c = unquote_constraints env evm c in
-  let inst = Instance.of_array ([||], Array.of_list vars) in
+  let inst = LevelInstance.of_array ([||], Array.of_list vars) in
   evm, (UVars.UContext.make { UVars.quals = [||]; UVars.univs = names} (inst, PConstraints.of_univs c))
 
 let denote_aucontext env evm trm (* of type AbstractContext.t *) : _ * UVars.AbstractContext.t =
   let i, c = unquote_pair trm in
   let l = unquote_list i in
   let vars = List.mapi (fun i l -> Level.var i) l in
-  let vars = Instance.of_array ([||], Array.of_list vars) in
+  let vars = LevelInstance.of_array ([||], Array.of_list vars) in
   let evm, c = unquote_constraints env evm c in
   evm, snd (abstract_universes (UContext.make { UVars.quals = [||]; UVars.univs = CArray.map_of_list unquote_name l}
                                   (vars, PConstraints.of_univs c)))
@@ -197,7 +191,7 @@ type universe_context_type =
 
 let _to_entry_inductive_universes = function
   | Monomorphic_uctx ctx -> UState.Monomorphic_entry (ctx, Univ.Level.Map.empty)
-  | Polymorphic_uctx ctx -> UState.Polymorphic_entry (AbstractContext.repr ctx)
+  | Polymorphic_uctx ctx -> UState.Polymorphic_entry (AbstractContext.repr ctx, None)
 
 let _denote_universes_decl env evm trm (* of type universes_decl *) : _ * universe_context_type =
   let (h, args) = app_full trm [] in
@@ -221,7 +215,7 @@ let denote_universes_entry env evm trm (* of type universes_entry *) : _ * UStat
     else bad_term_verb trm "denote_universes_entry"
   | ctx :: [] -> if constr_equall h cPolymorphic_entry then
                    let evm, ctx = denote_ucontext env evm ctx in
-                   evm, UState.Polymorphic_entry ctx
+                   evm, UState.Polymorphic_entry (ctx, None)
                  else
                    not_supported_verb trm "denote_universes_entry"
   | _ -> bad_term_verb trm "denote_universes_entry"
@@ -278,24 +272,22 @@ let unquote_mutual_inductive_entry env evm trm (* of type mutual_inductive_entry
        let evm, inds = map_evm (unquote_one_inductive_entry env) evm (unquote_list inds) in
        let evm, univs = denote_universes_entry env evm univs in
        let template = unquote_bool template in
-       let variance = unquote_map_option
-           (fun v -> CArray.map_of_list (unquote_map_option unquote_variance) (unquote_list v))
-           variance
-       in
+       (* The kernel represents variances by occurrences of universes, which MetaRocq does
+          not model: we let the kernel infer the variances of cumulative inductives. *)
+       let variance = Option.map (fun _ -> Entries.Infer_variances) (unquote_option variance) in
        let priv = unquote_map_option unquote_bool priv in
        let mind = { mind_entry_record = record;
               mind_entry_finite = finite;
               mind_entry_params = params;
               mind_entry_inds = inds;
               mind_entry_universes = Entries.Monomorphic_ind_entry;
-              mind_entry_variance = variance;
               mind_entry_private = priv }
        in
        let ctx, mind = match univs with
          | UState.Monomorphic_entry (ctx, _) ->
            if template then
              let mk_anon_names u =
-               let qs, us = UVars.Instance.to_array u in
+               let qs, us = UVars.LevelInstance.to_array u in
                { UVars.quals = Array.make (Array.length qs) Anonymous; UVars.univs = Array.make (Array.length us) Anonymous}
              in
              let uctx = UVars.UContext.of_context_set mk_anon_names ((Sorts.QVar.Set.empty, Sorts.ElimConstraints.empty), ctx)  in
@@ -303,9 +295,9 @@ let unquote_mutual_inductive_entry env evm trm (* of type mutual_inductive_entry
              let auctx, mind = Tm_util.RetypeMindEntry.abstract_mentry_univs uctx mind in
              Univ.ContextSet.empty, { mind with mind_entry_universes = Entries.Template_ind_entry { uctx = auctx; default_univs } }
           else ctx, mind
-       | UState.Polymorphic_entry uctx ->
+       | UState.Polymorphic_entry (uctx, _) ->
          let auctx, mind = Tm_util.RetypeMindEntry.abstract_mentry_univs uctx mind in
-         Univ.ContextSet.empty, { mind with mind_entry_universes = Entries.Polymorphic_ind_entry auctx }
+         Univ.ContextSet.empty, { mind with mind_entry_universes = Entries.Polymorphic_ind_entry (auctx, variance) }
        in
        evm, ctx, mind
     | _ -> bad_term_verb trm "unquote_mutual_inductive_entry"
@@ -565,7 +557,7 @@ let rec run_template_program_rec opaque_access ~poly ?(intactic=false) (k : Cons
          let evm, t' = denote_term env evm (reduce_all env evm t) in
          (* Typecheck. *)
          let evm, typ = Typing.type_of env evm (EConstr.of_constr t') in
-         let evm, typ = Evarsolve.refresh_universes (Some false) env evm typ in
+         let evm, typ = Evarsolve.refresh_universes ~status:Evd.univ_rigid (Some false) env evm typ in
          (* Solve evars. *)
          let evm = Typeclasses.resolve_typeclasses env evm in
          let t' = Evarutil.nf_evars_universes evm t' in
