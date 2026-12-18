@@ -196,10 +196,10 @@ struct
 
   let get_abstract_inductive_universes iu =
     match iu with
-    | Declarations.Monomorphic -> UVars.UContext.empty
-    | Polymorphic ctx -> UVars.AbstractContext.repr ctx
+    | Declarations.Template _ -> UVars.UContext.empty
+    | Declarations.Polymorphic ctx -> UVars.AbstractContext.repr ctx
 
-  let get_template_instance mind = match mind.Declarations.mind_template with
+  let get_template_instance mind = match Declareops.inductive_template mind with
   | None -> None
   | Some templ -> Some templ.template_defaults  
   
@@ -250,12 +250,14 @@ struct
     | Monomorphic_entry -> Q.mkMonomorphic_entry ()
     | Polymorphic_entry ctx -> Q.mkPolymorphic_entry (Q.quote_univ_context (UVars.AbstractContext.repr ctx))
 
-  let quote_universes_decl decl templ =
-    match decl, templ with
-    | _, Some templ ->
+  let quote_universes_decl (ctx : Declarations.universes) =
+    if UVars.AbstractContext.is_empty ctx then Q.mkMonomorphic_ctx ()
+    else Q.mkPolymorphic_ctx (Q.quote_abstract_univ_context ctx)
+
+  let quote_ind_universes_decl = function
+    | Declarations.Template templ ->
       Q.mkPolymorphic_ctx (Q.quote_abstract_univ_context (template_univ_context templ))
-    | Monomorphic, None -> Q.mkMonomorphic_ctx ()
-    | Polymorphic ctx, None -> Q.mkPolymorphic_ctx (Q.quote_abstract_univ_context ctx)
+    | Declarations.Polymorphic univs -> quote_universes_decl univs
 
   let quote_ugraph ?kept (g : UGraph.t) =
     let uctx = ugraph_contextset ?kept g in
@@ -305,7 +307,7 @@ struct
     (* The universe instance of an inductive type or constructor of [mib]
        applied to [args]. *)
     let quote_ind_instance env sigma mib pu args =
-      match mib.Declarations.mind_template with
+      match Declareops.inductive_template mib with
       | None -> Q.quote_univ_instance pu
       | Some templ ->
         Q.quote_universe_instance (template_instance (snd env) sigma templ mib args)
@@ -441,13 +443,13 @@ struct
       (* The type of an inductive of the block, abstracted over the template
          universes if template polymorphic, and its sort. *)
       let type_of_inductive oib =
-        match mib.Declarations.mind_template with
+        match Declareops.inductive_template mib with
         | None -> Inductive.type_of_inductive ((mib,oib),inst)
         | Some templ ->
           Term.it_mkProd_or_LetIn (Constr.mkSort templ.template_concl) oib.mind_arity_ctxt
       in
       let sort_of_inductive oib =
-        match mib.Declarations.mind_template with
+        match Declareops.inductive_template mib with
         | None -> inductive_sort oib
         | Some templ -> templ.template_concl
       in
@@ -524,9 +526,9 @@ struct
       in
       let nparams = Q.quote_int mib.Declarations.mind_nparams in
       let paramsctx, acc = quote_rel_context quote_term acc env sigma mib.Declarations.mind_params_ctxt in
-      let uctx = quote_universes_decl mib.Declarations.mind_universes mib.Declarations.mind_template in
+      let uctx = quote_ind_universes_decl mib.Declarations.mind_universes in
       (* Template universes are irrelevant for conversion. *)
-      let var = match mib.Declarations.mind_template with
+      let var = match Declareops.inductive_template mib with
         | Some templ ->
           Some (List.init (template_nunivs templ)
                   (fun _ -> Q.quote_variance UVars.Variance.Irrelevant))
@@ -639,7 +641,7 @@ struct
                   Feedback.msg_debug (str"Exception raised while checking body of " ++ KerName.print kn);
                   raise e
             in
-            let uctx = quote_universes_decl cd.const_universes None in
+            let uctx = quote_universes_decl cd.const_universes in
             let ty, acc =
               let ty = cd.const_type in
               let univs = Vars.universes_of_constr ty in
@@ -750,14 +752,14 @@ struct
 
   let quote_constant_body bypass opaque_access env evm cd =
     let ty, body = quote_constant_body_aux bypass opaque_access env evm cd in
-    Q.mk_constant_body ty body (quote_universes_decl cd.const_universes None)
+    Q.mk_constant_body ty body (quote_universes_decl cd.const_universes)
       (Q.quote_relevance cd.const_relevance)
 
   let quote_constant_entry bypass opaque_access env evm cd =
     let (ty, body) = quote_constant_body_aux bypass opaque_access env evm cd in
-    let uctx = match cd.const_universes with
-      | Polymorphic auctx -> Polymorphic_entry auctx
-      | Monomorphic -> Monomorphic_entry
+    let uctx =
+      if UVars.AbstractContext.is_empty cd.const_universes then Monomorphic_entry
+      else Polymorphic_entry cd.const_universes
     in
     let univs = quote_universes_entry uctx in
     match body with
